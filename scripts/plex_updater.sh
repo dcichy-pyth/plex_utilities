@@ -128,11 +128,11 @@ CHECK_EOF
 conestoga_check_all() {
   echo "=== Conestoga Devices: Plex Status ==="
   local found=0
-  while IFS='|' read -r name host user port method extra; do
+  while IFS='|' read -r -u 3 name host user port method extra; do
     [ -z "${name:-}" ] && continue
     found=1
     conestoga_check_one "$name" "$host" "$user" "${port:-22}" "${method:-auto}" "${extra:-}"
-  done < <(list_conestoga_devices)
+  done 3< <(list_conestoga_devices)
   if [ "$found" -eq 0 ]; then
     echo "No Conestoga devices configured in $DEVICES_CONF"
   fi
@@ -149,8 +149,8 @@ conestoga_update_one() {
     return 0
   fi
 
-  ssh -t -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -i "$HOME/.ssh/id_ed25519" -o IdentitiesOnly=yes -p "$port" "${user}@${host}" \
-    "METHOD='${method}' EXTRA='${extra}' bash -s" <<'REMOTE_EOF'
+  local remote_script b64
+  IFS= read -r -d '' remote_script <<'REMOTE_EOF' || true
 set -e
 detect_method="$METHOD"
 if [ "$detect_method" = "auto" ]; then
@@ -241,16 +241,20 @@ PYEOF
     ;;
 esac
 REMOTE_EOF
+  b64="$(printf '%s\n' "$remote_script" | base64 | tr -d '\r\n')"
+
+  ssh -t -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -i "$HOME/.ssh/id_ed25519" -o IdentitiesOnly=yes -p "$port" "${user}@${host}" \
+    "umask 077; f=/tmp/plex_upd_\$\$.sh; echo '${b64}' | base64 -d > \$f && METHOD='${method}' EXTRA='${extra}' bash \$f; rc=\$?; rm -f \$f; exit \$rc"
 }
 
 conestoga_update_all() {
   echo "=== Conestoga Devices: Update Plex ==="
   local found=0
-  while IFS='|' read -r name host user port method extra; do
+  while IFS='|' read -r -u 3 name host user port method extra; do
     [ -z "${name:-}" ] && continue
     found=1
     conestoga_update_one "$name" "$host" "$user" "${port:-22}" "${method:-auto}" "${extra:-}" || true
-  done < <(list_conestoga_devices)
+  done 3< <(list_conestoga_devices)
   if [ "$found" -eq 0 ]; then
     echo "No Conestoga devices configured in $DEVICES_CONF"
   fi
