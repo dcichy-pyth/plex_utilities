@@ -82,15 +82,31 @@ conestoga_check_one() {
   echo "Device: $name (${user}@${host}:${port}, method=${method})"
   echo "------------------------------------------------------------"
 
-  local ssh_opts=(-o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new -p "$port")
-  if ! ssh -o BatchMode=yes "${ssh_opts[@]}" "${user}@${host}" '
+  local ssh_opts=(-o ConnectTimeout=8 -o StrictHostKeyChecking=accept-new -i "$HOME/.ssh/id_ed25519" -o IdentitiesOnly=yes -p "$port")
+  if ! ssh -o BatchMode=yes "${ssh_opts[@]}" "${user}@${host}" 'bash -s' <<'CHECK_EOF'
     echo "Host: $(hostname) | OS: $(grep PRETTY_NAME /etc/os-release 2>/dev/null | cut -d= -f2 | tr -d "\"")"
-    if command -v dpkg-query >/dev/null 2>&1 && dpkg-query -W -f="${Status} ${Version}\n" plexmediaserver 2>/dev/null | grep -q "install ok installed"; then
-      echo "APT PlexMediaServer: $(dpkg-query -W -f="${Version}" plexmediaserver)"
-      systemctl is-active plexmediaserver 2>/dev/null || true
+    if command -v dpkg-query >/dev/null 2>&1 && dpkg-query -W -f='${Status}\n' plexmediaserver 2>/dev/null | grep -q "install ok installed"; then
+      inst_ver="$(dpkg-query -W -f='${Version}' plexmediaserver)"
+      svc_state="$(systemctl is-active plexmediaserver 2>/dev/null || echo unknown)"
+      echo "Installed PlexMediaServer (deb/apt): ${inst_ver} (service: ${svc_state})"
+      arch="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+      python3 - "$inst_ver" "$arch" <<'PYEOF' 2>/dev/null || true
+import json, sys, urllib.request
+inst, arch = sys.argv[1], sys.argv[2]
+build_map = {"amd64": "linux-x86_64", "arm64": "linux-aarch64", "armhf": "linux-armv7neon"}
+target_build = build_map.get(arch, "linux-x86_64")
+req = urllib.request.Request("https://plex.tv/api/downloads/5.json", headers={"User-Agent": "PlexUpdater/1.0"})
+with urllib.request.urlopen(req, timeout=8) as r:
+    data = json.load(r)
+linux = data.get("computer", {}).get("Linux", {})
+latest = linux.get("version", "")
+if latest:
+    status = "UP TO DATE" if inst == latest else "UPDATE AVAILABLE"
+    print(f"Latest official Plex (Linux/{arch}):  {latest}  [{status}]")
+PYEOF
     fi
     if command -v docker >/dev/null 2>&1; then
-      plex_c=$(docker ps -a --format "{{.Names}} | {{.Image}} | {{.Status}}" 2>/dev/null | grep -i plex || true)
+      plex_c=$(docker ps -a --format '{{.Names}} | {{.Image}} | {{.Status}}' 2>/dev/null | grep -i plex || true)
       if [ -n "$plex_c" ]; then
         echo "Docker Plex:"
         echo "$plex_c"
@@ -100,7 +116,8 @@ conestoga_check_one() {
       echo "Snap Plex:"
       snap list plexmediaserver
     fi
-  ' 2>&1; then
+CHECK_EOF
+  then
     echo ""
     echo "Note: Passwordless SSH to ${user}@${host} did not succeed."
     echo "      Update the SSH username in scripts/conestoga_devices.conf (option 7)"
@@ -132,7 +149,7 @@ conestoga_update_one() {
     return 0
   fi
 
-  ssh -t -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -p "$port" "${user}@${host}" \
+  ssh -t -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new -i "$HOME/.ssh/id_ed25519" -o IdentitiesOnly=yes -p "$port" "${user}@${host}" \
     "METHOD='${method}' EXTRA='${extra}' bash -s" <<'REMOTE_EOF'
 set -e
 detect_method="$METHOD"
@@ -154,9 +171,46 @@ fi
 echo "Using update method: $detect_method"
 case "$detect_method" in
   apt)
-    echo "Before: $(dpkg-query -W -f='${Version}' plexmediaserver 2>/dev/null || echo unknown)"
-    sudo apt-get update
-    sudo apt-get install -y --only-upgrade plexmediaserver
+    before_ver="$(dpkg-query -W -f='${Version}' plexmediaserver 2>/dev/null || echo unknown)"
+    echo "Before: $before_ver"
+    if grep -rqi "downloads.plex.tv" /etc/apt/sources.list /etc/apt/sources.list.d/ 2>/dev/null; then
+      sudo apt-get update
+      sudo apt-get install -y --only-upgrade plexmediaserver
+    else
+      arch="$(dpkg --print-architecture 2>/dev/null || echo amd64)"
+      read -r latest_ver deb_url < <(python3 - "$arch" <<'PYEOF'
+import json, sys, urllib.request
+arch = sys.argv[1]
+build_map = {"amd64": "linux-x86_64", "arm64": "linux-aarch64", "armhf": "linux-armv7neon"}
+target_build = build_map.get(arch, "linux-x86_64")
+req = urllib.request.Request("https://plex.tv/api/downloads/5.json", headers={"User-Agent": "PlexUpdater/1.0"})
+with urllib.request.urlopen(req, timeout=15) as r:
+    data = json.load(r)
+linux = data.get("computer", {}).get("Linux", {})
+ver = linux.get("version", "")
+url = ""
+for rel in linux.get("releases", []):
+    if rel.get("distro") == "debian" and rel.get("build") == target_build:
+        url = rel.get("url", "")
+        break
+print(ver, url)
+PYEOF
+      )
+      echo "Latest official Plex: ${latest_ver:-unknown}"
+      if [ -z "${deb_url:-}" ]; then
+        echo "Could not find official Debian .deb download URL for architecture $arch."
+        exit 1
+      fi
+      if [ "$before_ver" = "$latest_ver" ]; then
+        echo "Plex Media Server is already up to date ($before_ver)."
+      else
+        tmp_deb="/tmp/plexmediaserver_${latest_ver}.deb"
+        echo "Downloading $deb_url ..."
+        curl -fL "$deb_url" -o "$tmp_deb"
+        sudo apt-get install -y "$tmp_deb"
+        rm -f "$tmp_deb"
+      fi
+    fi
     sudo systemctl status plexmediaserver --no-pager -l | head -n 12 || true
     echo "After:  $(dpkg-query -W -f='${Version}' plexmediaserver 2>/dev/null || echo unknown)"
     ;;
